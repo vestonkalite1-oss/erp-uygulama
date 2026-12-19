@@ -4,23 +4,134 @@ on:
   push:
   workflow_dispatch:
 
+env:
+  SITE_URL: https://statuesque-granita-4b93d0.netlify.app
+
 jobs:
   exe:
     runs-on: windows-latest
+    timeout-minutes: 30
     defaults:
       run:
-        working-directory: masaustu
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Proje dosyalarını oluştur
+        run: |
+          mkdir -p masaustu/build
+          cd masaustu
+          cat > package.json <<'EOF'
+          {
+            "name": "erp-takip-masaustu",
+            "version": "1.0.0",
+            "description": "ERP Takip Programı masaüstü uygulaması",
+            "author": "Veston",
+            "main": "main.js",
+            "private": true,
+            "devDependencies": {
+              "electron": "^45.4.1",
+              "electron-builder": "^26.18.0"
+            },
+            "build": {
+              "appId": "com.veston.erptakip.masaustu",
+              "productName": "ERP Takip",
+              "directories": { "output": "dist" },
+              "files": ["main.js", "offline.html", "icon.png"],
+              "win": { "target": "nsis", "icon": "build/icon.ico", "artifactName": "ERP-Takip-Kurulum.${ext}" },
+              "linux": { "target": "dir" },
+              "nsis": { "oneClick": false, "allowToChangeInstallationDirectory": true, "createDesktopShortcut": true, "createStartMenuShortcut": true }
+            }
+          }
+          EOF
+          cat > main.js <<EOF
+          // ERP Takip Programı - masaüstü uygulaması (Electron): siteyi kendi penceresinde açar, Chrome gerekmez.
+          const { app, BrowserWindow, session, shell } = require("electron");
+          const path = require("path");
+          const SITE = "$SITE_URL";
+          if (!app.requestSingleInstanceLock()) { app.quit(); }
+          let pencere = null;
+          function ac() {
+            pencere = new BrowserWindow({
+              width: 1366, height: 860, minWidth: 900, minHeight: 600,
+              title: "ERP Takip Programı",
+              icon: path.join(__dirname, "icon.png"),
+              autoHideMenuBar: true,
+              webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+            });
+            pencere.removeMenu();
+            pencere.loadURL(SITE);
+            pencere.webContents.on("did-fail-load", (e, kod, aciklama, url, anaCerceve) => {
+              if (anaCerceve && kod !== -3) pencere.loadFile(path.join(__dirname, "offline.html"));
+            });
+            pencere.webContents.setWindowOpenHandler(({ url }) => {
+              if (!url.startsWith(SITE)) shell.openExternal(url);
+              return { action: "deny" };
+            });
+            pencere.on("closed", () => { pencere = null; });
+          }
+          app.on("second-instance", () => { if (pencere) { if (pencere.isMinimized()) pencere.restore(); pencere.focus(); } });
+          app.whenReady().then(() => {
+            app.setAppUserModelId("com.veston.erptakip.masaustu");
+            session.defaultSession.setPermissionRequestHandler((wc, izin, geri) => {
+              geri(["media", "clipboard-sanitized-write"].includes(izin) && wc.getURL().startsWith(SITE));
+            });
+            ac();
+            app.on("activate", () => { if (!pencere) ac(); });
+          });
+          app.on("window-all-closed", () => app.quit());
+          EOF
+          cat > offline.html <<EOF
+          <!doctype html><html lang="tr"><head><meta charset="utf-8"><title>ERP Takip</title>
+          <style>body{font-family:Segoe UI,Arial,sans-serif;background:#F0F3F8;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
+          .k{background:#fff;padding:32px 40px;border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.12);text-align:center;max-width:420px}
+          button{margin-top:16px;padding:12px 22px;font-size:16px;font-weight:700;background:#0B5ED7;color:#fff;border:none;border-radius:8px;cursor:pointer}</style></head>
+          <body><div class="k"><h2>ERP Takip</h2><p>Sunucuya bağlanılamadı. İnternet bağlantınızı kontrol edin.</p>
+          <button onclick="location.href='$SITE_URL'">Tekrar dene</button></div></body></html>
+          EOF
+
+      - name: Uygulama simgesini üret
+        working-directory: masaustu
+        run: |
+          python -m pip install pillow
+          cat > simge.py <<'EOF'
+          from PIL import Image, ImageDraw, ImageFont
+          def yazi(size):
+              for yol in ("C:/Windows/Fonts/arialbd.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"):
+                  try:
+                      return ImageFont.truetype(yol, size)
+                  except Exception:
+                      pass
+              return ImageFont.load_default(size)
+          boyut = 512
+          im = Image.new("RGBA", (boyut, boyut), (0, 0, 0, 0))
+          d = ImageDraw.Draw(im)
+          d.rounded_rectangle([0, 0, boyut - 1, boyut - 1], radius=110, fill=(11, 94, 215, 255))
+          f = yazi(190)
+          b = d.textbbox((0, 0), "ERP", font=f)
+          w, h = b[2] - b[0], b[3] - b[1]
+          d.text(((boyut - w) / 2 - b[0], (boyut - h) / 2 - b[1]), "ERP", font=f, fill=(255, 255, 255, 255))
+          im.save("icon.png")
+          im.resize((256, 256), Image.LANCZOS).save("build/icon.ico", sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+          print("Simge üretildi")
+          EOF
+          python simge.py
+
       - name: Paketleri yükle
-        run: npm ci
+        working-directory: masaustu
+        run: npm install
+
       - name: Kurulum dosyasını derle
+        working-directory: masaustu
         run: npx electron-builder --win nsis --publish never
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
+
       - name: Kurulum dosyasını yayınla
         uses: actions/upload-artifact@v4
         with:

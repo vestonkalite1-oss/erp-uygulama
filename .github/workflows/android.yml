@@ -4,12 +4,17 @@ on:
   push:
   workflow_dispatch:
 
+env:
+  SITE_URL: https://statuesque-granita-4b93d0.netlify.app
+
 jobs:
   apk:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -17,19 +22,119 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Android lisanslarını kabul et
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-      - name: Paketleri yükle
-        run: npm ci
+
+      - name: Proje dosyalarını oluştur
+        run: |
+          mkdir app
+          cd app
+          mkdir www
+          SITE_HOST="${SITE_URL#https://}"
+          cat > package.json <<EOF
+          {
+            "name": "erp-takip-android",
+            "version": "1.0.0",
+            "private": true,
+            "dependencies": {
+              "@capacitor/android": "^8.6.2",
+              "@capacitor/cli": "^8.6.2",
+              "@capacitor/core": "^8.6.2",
+              "@capacitor-mlkit/barcode-scanning": "^8.2.2"
+            }
+          }
+          EOF
+          cat > capacitor.config.json <<EOF
+          {
+            "appId": "com.veston.erptakip",
+            "appName": "ERP Takip",
+            "webDir": "www",
+            "server": {
+              "url": "$SITE_URL",
+              "androidScheme": "https",
+              "allowNavigation": ["$SITE_HOST", "*.supabase.co"]
+            }
+          }
+          EOF
+          cat > www/index.html <<'EOF'
+          <!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ERP Takip</title></head>
+          <body style="font-family:Arial,sans-serif;text-align:center;padding:40px"><h2>ERP Takip</h2><p>Sunucuya bağlanılamadı. İnternet bağlantınızı kontrol edip uygulamayı yeniden açın.</p></body></html>
+          EOF
+
+      - name: Paketleri yükle ve Android projesini üret
+        working-directory: app
+        run: |
+          npm install
+          npx cap add android
+
+      - name: Android ayarlarını uygula (izinler ve barkod okuyucu bileşeni)
+        working-directory: app
+        run: |
+          cat > yama.py <<'EOF'
+          p = "android/app/src/main/AndroidManifest.xml"
+          m = open(p, encoding="utf-8").read()
+          if "barcode_ui" not in m:
+              m = m.replace("<provider", '<meta-data android:name="com.google.mlkit.vision.DEPENDENCIES" android:value="barcode_ui" />\n\n        <provider', 1)
+              izin = '<uses-permission android:name="android.permission.INTERNET" />'
+              m = m.replace(izin, izin + '\n    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />', 1)
+          open(p, "w", encoding="utf-8").write(m)
+          assert "barcode_ui" in m and "CAMERA" in m, "Manifest yaması uygulanamadı"
+          print("Manifest güncellendi")
+          EOF
+          python yama.py
+
+      - name: Uygulama simgesini üret
+        working-directory: app
+        run: |
+          python -m pip install pillow
+          cat > simge.py <<'EOF'
+          from PIL import Image, ImageDraw, ImageFont
+          res = "android/app/src/main/res/"
+          def yazi(size):
+              for yol in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "C:/Windows/Fonts/arialbd.ttf"):
+                  try:
+                      return ImageFont.truetype(yol, size)
+                  except Exception:
+                      pass
+              return ImageFont.load_default(size)
+          def simge(boyut, oran, arka=None, yuvarlak=False):
+              im = Image.new("RGBA", (boyut, boyut), arka if arka else (0, 0, 0, 0))
+              d = ImageDraw.Draw(im)
+              f = yazi(int(boyut * oran))
+              b = d.textbbox((0, 0), "ERP", font=f)
+              w, h = b[2] - b[0], b[3] - b[1]
+              d.text(((boyut - w) / 2 - b[0], (boyut - h) / 2 - b[1]), "ERP", font=f, fill=(255, 255, 255, 255))
+              if yuvarlak:
+                  mk = Image.new("L", (boyut, boyut), 0)
+                  ImageDraw.Draw(mk).ellipse([0, 0, boyut - 1, boyut - 1], fill=255)
+                  im.putalpha(mk)
+              return im
+          mavi = (11, 94, 215, 255)
+          open(res + "values/ic_launcher_background.xml", "w", encoding="utf-8").write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#0B5ED7</color>\n</resources>\n')
+          for klasor, (k, v) in {"mdpi": (48, 108), "hdpi": (72, 162), "xhdpi": (96, 216), "xxhdpi": (144, 324), "xxxhdpi": (192, 432)}.items():
+              simge(k, 0.34, mavi).save(res + "mipmap-" + klasor + "/ic_launcher.png")
+              simge(k, 0.34, mavi, yuvarlak=True).save(res + "mipmap-" + klasor + "/ic_launcher_round.png")
+              simge(v, 0.24).save(res + "mipmap-" + klasor + "/ic_launcher_foreground.png")
+          print("Simgeler üretildi")
+          EOF
+          python simge.py
+
       - name: Android projesini eşitle
+        working-directory: app
         run: npx cap sync android
+
       - name: APK derle
-        working-directory: android
+        working-directory: app/android
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
+
       - name: APK dosyasını yayınla
         uses: actions/upload-artifact@v4
         with:
           name: ERP-Takip-Android-APK
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: app/android/app/build/outputs/apk/debug/app-debug.apk
